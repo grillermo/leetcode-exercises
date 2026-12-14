@@ -1,0 +1,287 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Backs up every LeetCode problem you have solved, with all your accepted
+# submissions, into this repo:
+#
+#   <frontend id>/challenge.md                     problem statement (kept if it exists)
+#   <frontend id>/submissions/<date>_<id>.<ext>     each accepted submission
+#   README.md                                       index of all problems
+#
+# Auth comes from your logged-in Chrome session: the LEETCODE_SESSION and
+# csrftoken cookies are read from Chrome's cookie store and decrypted with the
+# "Chrome Safe Storage" key (macOS may ask you to allow Keychain access).
+# Override with LEETCODE_SESSION and LEETCODE_CSRFTOKEN env vars.
+#
+# Re-running is safe: files that already exist are left untouched.
+
+require "json"
+require "net/http"
+require "open3"
+require "openssl"
+require "fileutils"
+require "tmpdir"
+require "time"
+
+ROOT = File.expand_path("..", __dir__)
+GRAPHQL = URI("https://leetcode.com/graphql/")
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " \
+             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+EXTENSIONS = {
+  "ruby" => "rb", "python" => "py", "python3" => "py", "pythondata" => "py",
+  "javascript" => "js", "typescript" => "ts", "java" => "java", "cpp" => "cpp",
+  "c" => "c", "csharp" => "cs", "golang" => "go", "rust" => "rs", "swift" => "swift",
+  "kotlin" => "kt", "scala" => "scala", "php" => "php", "dart" => "dart",
+  "elixir" => "ex", "erlang" => "erl", "racket" => "rkt", "mysql" => "sql",
+  "mssql" => "sql", "oraclesql" => "sql", "postgresql" => "sql", "bash" => "sh"
+}.freeze
+ACCEPTED = 10
+
+module ChromeCookies
+  module_function
+
+  def leetcode
+    if ENV["LEETCODE_SESSION"] && ENV["LEETCODE_CSRFTOKEN"]
+      return { "LEETCODE_SESSION" => ENV["LEETCODE_SESSION"], "csrftoken" => ENV["LEETCODE_CSRFTOKEN"] }
+    end
+
+    key = OpenSSL::PKCS5.pbkdf2_hmac_sha1(keychain_password, "saltysalt", 1003, 16)
+    profiles.each do |db|
+      cookies = read(db, key)
+      return cookies if cookies["LEETCODE_SESSION"]
+    end
+    abort "No LeetCode session found in Chrome. Log in to leetcode.com in Chrome and run again."
+  end
+
+  def profiles
+    Dir[File.expand_path("~/Library/Application Support/Google/Chrome/*/Cookies")]
+  end
+
+  def keychain_password
+    out, status = Open3.capture2("security", "find-generic-password", "-w", "-s", "Chrome Safe Storage")
+    abort "Could not read the Chrome Safe Storage key from the Keychain" unless status.success?
+    out.strip
+  end
+
+  # Chrome keeps the DB locked while running, so query a copy.
+  def read(db, key)
+    Dir.mktmpdir do |dir|
+      copy = File.join(dir, "Cookies")
+      FileUtils.cp(db, copy)
+      version = sqlite(copy, "select value from meta where key = 'version'").first&.fetch("value").to_i
+      rows = sqlite(copy, "select name, hex(encrypted_value) as value from cookies where host_key like '%leetcode.com'")
+      rows.to_h { |row| [row["name"], decrypt([row["value"]].pack("H*"), key, version)] }.compact
+    end
+  end
+
+  def sqlite(db, sql)
+    out, status = Open3.capture2("sqlite3", "-json", db, sql)
+    status.success? && !out.strip.empty? ? JSON.parse(out) : []
+  end
+
+  def decrypt(blob, key, version)
+    return nil unless blob.start_with?("v10")
+
+    cipher = OpenSSL::Cipher.new("aes-128-cbc").decrypt
+    cipher.key = key
+    cipher.iv = " " * 16
+    plain = cipher.update(blob.byteslice(3..)) + cipher.final
+    plain = plain.byteslice(32..) if version >= 24 # SHA-256 of the host is prepended
+    plain.force_encoding("UTF-8")
+  end
+end
+
+class LeetCode
+  def initialize(cookies)
+    @cookie = cookies.map { |k, v| "#{k}=#{v}" }.join("; ")
+    @csrf = cookies.fetch("csrftoken")
+    @http = Net::HTTP.start(GRAPHQL.host, GRAPHQL.port, use_ssl: true)
+  end
+
+  def username
+    query("{ userStatus { username isSignedIn } }").dig("userStatus", "username") ||
+      abort("The LeetCode session is not signed in")
+  end
+
+  def progress
+    questions = []
+    loop do
+      page = query(<<~GQL, filters: { skip: questions.size, limit: 50 })["userProgressQuestionList"]
+        query($filters: UserProgressQuestionListInput) {
+          userProgressQuestionList(filters: $filters) {
+            totalNum
+            questions { frontendId title titleSlug difficulty questionStatus }
+          }
+        }
+      GQL
+      questions.concat(page["questions"])
+      break if questions.size >= page["totalNum"] || page["questions"].empty?
+    end
+    questions
+  end
+
+  def accepted_submissions(slug)
+    submissions = []
+    offset = 0
+    key = nil
+    loop do
+      page = query(<<~GQL, slug: slug, offset: offset, limit: 20, lastKey: key)["questionSubmissionList"]
+        query($slug: String!, $offset: Int!, $limit: Int!, $lastKey: String) {
+          questionSubmissionList(questionSlug: $slug, offset: $offset, limit: $limit, lastKey: $lastKey) {
+            hasNext lastKey
+            submissions { id statusDisplay }
+          }
+        }
+      GQL
+      submissions.concat(page["submissions"].select { |s| s["statusDisplay"] == "Accepted" })
+      break unless page["hasNext"]
+
+      offset += 20
+      key = page["lastKey"]
+    end
+    submissions.map { |s| s["id"] }
+  end
+
+  def submission(id)
+    query(<<~GQL, id: Integer(id))["submissionDetails"]
+      query($id: Int!) {
+        submissionDetails(submissionId: $id) {
+          id code timestamp statusCode runtimeDisplay runtimePercentile memoryDisplay memoryPercentile
+          lang { name verboseName }
+        }
+      }
+    GQL
+  end
+
+  def question(slug)
+    query(<<~GQL, slug: slug)["question"]
+      query($slug: String!) {
+        question(titleSlug: $slug) {
+          questionFrontendId title titleSlug difficulty content isPaidOnly
+          topicTags { name }
+          hints
+        }
+      }
+    GQL
+  end
+
+  private
+
+  def query(gql, **variables)
+    attempts = 0
+    begin
+      sleep 0.4 # be gentle with the API
+      request = Net::HTTP::Post.new(GRAPHQL)
+      request["Content-Type"] = "application/json"
+      request["Cookie"] = @cookie
+      request["x-csrftoken"] = @csrf
+      request["Referer"] = "https://leetcode.com/"
+      request["User-Agent"] = USER_AGENT
+      request.body = JSON.generate(query: gql, variables: variables)
+      response = @http.request(request)
+      raise "HTTP #{response.code}: #{response.body[0, 200]}" unless response.is_a?(Net::HTTPSuccess)
+
+      body = JSON.parse(response.body)
+      raise "GraphQL error: #{body['errors'].to_json}" if body["errors"]
+
+      body.fetch("data")
+    rescue StandardError => e
+      attempts += 1
+      raise if attempts > 3
+
+      warn "  retrying (#{e.message[0, 120]})"
+      sleep 2**attempts
+      retry
+    end
+  end
+end
+
+def markdown(html)
+  out, status = Open3.capture2("pandoc", "-f", "html", "-t", "gfm", "--wrap=none", stdin_data: html)
+  status.success? ? out : html
+end
+
+def challenge_md(question)
+  id = question["questionFrontendId"]
+  url = "https://leetcode.com/problems/#{question['titleSlug']}/"
+  parts = ["[#{id}\\. #{question['title']}](#{url})", question["difficulty"]]
+  tags = question["topicTags"].map { |t| t["name"] }
+  parts << "Topics: #{tags.join(', ')}" if tags.any?
+  parts << (question["content"] ? markdown(question["content"]).strip : "_Premium problem: statement not available._")
+  if question["hints"].any?
+    parts << "## Hints\n\n#{question['hints'].each_with_index.map { |h, i| "#{i + 1}. #{markdown(h).strip}" }.join("\n")}"
+  end
+  "#{parts.join("\n\n")}\n"
+end
+
+def write_new(path, content)
+  return false if File.exist?(path)
+
+  FileUtils.mkdir_p(File.dirname(path))
+  File.write(path, content)
+  true
+end
+
+leetcode = LeetCode.new(ChromeCookies.leetcode)
+puts "Signed in as #{leetcode.username}"
+
+questions = leetcode.progress
+puts "#{questions.size} problems in your history"
+index = []
+
+questions.each do |q|
+  id = q["frontendId"]
+  ids = leetcode.accepted_submissions(q["titleSlug"])
+  if ids.empty?
+    puts "#{id}. #{q['title']}: no accepted submission, skipped"
+    next
+  end
+
+  dir = File.join(ROOT, id)
+  question = leetcode.question(q["titleSlug"])
+  wrote_challenge = write_new(File.join(dir, "challenge.md"), challenge_md(question))
+
+  new_files = 0
+  dates = []
+  ids.each do |sid|
+    existing = Dir[File.join(dir, "submissions", "*_#{sid}.*")].first
+    if existing
+      dates << File.basename(existing)[0, 10]
+      next
+    end
+
+    s = leetcode.submission(sid)
+    date = Time.at(Integer(s["timestamp"])).utc.strftime("%Y-%m-%d")
+    dates << date
+    ext = EXTENSIONS.fetch(s.dig("lang", "name"), "txt")
+    header = "Accepted #{Time.at(Integer(s['timestamp'])).utc.iso8601} · #{s.dig('lang', 'verboseName')} · " \
+             "runtime #{s['runtimeDisplay']} (beats #{s['runtimePercentile']&.round(1)}%) · " \
+             "memory #{s['memoryDisplay']} (beats #{s['memoryPercentile']&.round(1)}%)"
+    File.write(File.join(dir, "submissions", "#{date}_#{sid}.meta"), "#{header}\n") if
+      write_new(File.join(dir, "submissions", "#{date}_#{sid}.#{ext}"), "#{s['code'].chomp}\n")
+    new_files += 1
+  end
+
+  index << { id: id, title: q["title"], slug: q["titleSlug"], difficulty: q["difficulty"].capitalize,
+             accepted: ids.size, last: dates.max }
+  puts "#{id}. #{q['title']}: #{ids.size} accepted, #{new_files} new#{', challenge.md written' if wrote_challenge}"
+end
+
+rows = index.sort_by { |r| r[:id].to_i }.map do |r|
+  "| [#{r[:id]}](#{r[:id]}/) | [#{r[:title]}](https://leetcode.com/problems/#{r[:slug]}/) | " \
+    "#{r[:difficulty]} | #{r[:accepted]} | #{r[:last]} |"
+end
+File.write(File.join(ROOT, "README.md"), <<~MD)
+  # LeetCode
+
+  My solved LeetCode problems. Each folder holds the problem statement (`challenge.md`) and every
+  accepted submission under `submissions/` (`<date>_<submission id>.<ext>`, with its runtime and
+  memory in the matching `.meta` file).
+
+  Refresh with `bin/backup` while logged in to leetcode.com in Chrome.
+
+  | # | Problem | Difficulty | Accepted submissions | Last accepted |
+  |---|---------|------------|---------------------:|---------------|
+  #{rows.join("\n")}
+MD
+puts "Backed up #{index.size} problems"
